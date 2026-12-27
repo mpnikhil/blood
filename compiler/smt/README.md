@@ -55,3 +55,11 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
 - A closure is checked under the function that holds it. What it is called with is not tracked, so its
   clauses are `proved` or `unknown`.
 - A clause called through a function value is not listed, and neither is a trap inside an `ensures`.
+
+## Printing a body for Lean
+
+`blood proof --lean SYM` asks no solver. It prints the compiled body of `SYM`, everything it calls and
+every constant they read as Lean 4 data (`lean.blood`), for proofs that a solver can't find.
+`proofs/lean` gives that data a meaning and proves `std.hash.crc32` right for every input. An op, a
+type or a parameter the model has no meaning for is printed as `unsupported`, where a run gets stuck,
+so it can block a proof and never help one.

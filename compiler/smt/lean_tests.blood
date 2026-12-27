@@ -1,0 +1,62 @@
+/// What `lean_module` prints for small bodies, and what it refuses to give a meaning.
+namespace blood.smt;
+
+priv fn lt_inst(move op: compiler.BirOp) -> compiler.BirInst { compiler.BirInst { origin: .None, op, body_start: 0, body_len: 0 } }
+
+/// One block over types `u32`, `[u32; 2]` and `mut u32`, with one parameter in slot 0.
+priv fn lt_proc(ops: Vec<compiler.BirOp>, convention: compiler.ParamConvention, move refs: Vec<Option<blood.Hash>>) -> Proc {
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, return_type: 0, slots: [], reg_types: [],
+        params: [compiler.BirParam { name: "x", slot: 0, ty: 0, convention }],
+        blocks: [compiler.BirBlock { id: 0, label: "entry", insts: [lt_inst(op.clone()) for op in ops], term: .Return { value: 1, origin: .None }, loop_origin: .None }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    Proc { name: "app.f", f, types: [.Scalar { scalar: .U32 }, .Array { elem: 0, len: 2 }, .Mut { elem: 0 }], callees: [.None for _ in refs], refs }
+}
+
+priv fn lt_print(move p: Proc) -> str { lean_module(Program { procs: [p] }, 0, Map.new(), "T") }
+
+test "lean prints a body as data" {
+    let text = lt_print(lt_proc([
+        .LoadPlace { dst: 0, place: compiler.BirPlace { root: 0, projections: [] } }
+        .Const { dst: 2, value: .Scalar { scalar: .U32, bits: 7 } }
+        .Binary { dst: 1, operand_ty: 0, op: .IntAddNoWrap, lhs: 0, rhs: 2 }
+    ], .Read, []))
+    assert text.contains("params := [0]")
+    assert text.contains(".loadPlace 0 0 []")
+    assert text.contains(".const 2 (.int 7)")
+    assert text.contains(".binary 1 (.int false 32) .addNoWrap 0 2")
+    assert text.contains("term := .ret 1")
+    assert text.contains("refused := \"\"")
+    assert !text.contains("unsupported")
+}
+
+test "lean says what it leaves out" {
+    // A missing callee, an unknown constant, an op with no rule and a store through `mut`.
+    let text = lt_print(lt_proc([
+        .Call { dst: 1, callee: 0, args: [] }
+        .LoadConstDef { dst: 1, def_hash: 0 }
+        .Binary { dst: 1, operand_ty: 0, op: .IntDivChecked, lhs: 1, rhs: 1 }
+        .StorePlace { place: compiler.BirPlace { root: 0, projections: [.Deref { elem_ty: 0, mutable: true }] }, src: 1 }
+    ], .Read, [.None]))
+    for name in ["Call", "LoadConstDef", "Binary", "StorePlace"] { assert text.contains(".unsupported \"$name\"") }
+}
+
+test "lean refuses a parameter the callee can change" {
+    assert lt_print(lt_proc([], .Inout, [])).contains("refused := \"a parameter that is not read-only\"")
+    assert lt_print(lt_proc([], .Move, [])).contains("refused := \"a parameter that is not read-only\"")
+}
+
+test "lean prints tables row by row" {
+    let h = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let nodes: Vec<compiler.BirConstNode> = [
+        .Scalar { scalar: .U32, bits: 5 }, .Scalar { scalar: .U32, bits: 6 }, .Array { items: [0, 1] }, .Array { items: [2, 2] },
+    ]
+    let p = lt_proc([.LoadConstDef { dst: 1, def_hash: 0 }], .Read, [.Some(h)])
+    let values: Map<blood.Hash, LeanConst> = Map.new()
+    values.insert(h, LeanConst { nodes, root: 3 })
+    let text = lean_module(Program { procs: [p] }, 0, values, "T")
+    assert text.contains("def const0_1 : Val := ints [5, 6]")
+    assert text.contains("def const0 : Val := .seq [const0_0, const0_1]")
+    assert text.contains(".loadConst 1 0")
+}

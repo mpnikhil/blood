@@ -381,7 +381,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     }
     // An unchanged run already has its report.
     let kept = proof_cache(inv.db, inv.frozen, identity.image)
-    let report_key: Option<blood_core.ContentDigest> = if req.mode is ProfileMode.Contracts { options, .. } {
+    let report_key: Option<blood_core.ContentDigest> = if req.mode is ProfileMode.Contracts { options, .. } && !options.lean {
         proof_report_key(kept, options, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
     } else { .None }
     if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep) { return render_contract_report(rep, fmt) }
@@ -477,7 +477,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let open = try { prof_k2_access_open(mut cls_cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             if open is .Some(false) { fns.push(move c.name) } else { skipped_fns += 1u64 }
         }
-        if req.mode is ProfileMode.Contracts { .. } {
+        if req.mode is ProfileMode.Contracts { options, .. } && !options.lean {
             fns = try { contract_pick(mut cls_cs, fns, id_by_name, request)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
         }
     }
@@ -545,6 +545,10 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
                 let .Some(dn) = name_by_id.get_view(rid) else { continue }
                 if fn_set.contains(dn) { wanted.push(ContractRoot { name: r.name.clone(), def: dn.to_owned(), id: rid }) }
+            }
+            if opts.lean {
+                let text = try { contract_lean(mut cs, link, wanted)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+                return .{ text, code: 0 }
             }
             let bodies = ContractBodies {}
             let jobs = try { contract_jobs(mut cs, link, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }

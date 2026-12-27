@@ -1,0 +1,30 @@
+namespace std.zzops;
+
+pub fn mix(a: u32, b: u32, sh: u32, d: [u8]) -> u64 {
+    let r: u64 = (a & b).to_u64() + (a | b).to_u64() * 3 + (a ^ b).to_u64() * 5
+    if sh < 32 { r = r ^ (a >> sh).to_u64() ^ (b << sh).to_u64() }
+    r = r ^ (~a).to_u64()
+    if a < b { r = r + 1 }
+    if a <= b { r = r + 2 }
+    if a > b { r = r + 4 }
+    if a >= b { r = r + 8 }
+    if a == b { r = r + 16 }
+    if a != b { r = r + 32 }
+    let i: u64 = 0
+    while i < d.len { r = (r >> 1) + d[i].to_u64() * 77; i += 1 }
+    r
+}
+
+@overflow(wrap)
+pub fn wraps(a: u32, b: u32, sh: u32) -> u32 { ((a + b) * (a - b)) ^ (a << sh) ^ (b >> sh) }
+
+pub fn adds(a: u32, b: u32) -> u32 { a + b }
+pub fn subs(a: u32, b: u32) -> u32 { a - b }
+pub fn muls(a: u32, b: u32) -> u32 { a * b }
+pub fn shls(a: u32, b: u32) -> u32 { a << b }
+pub fn shrs(a: u32, b: u32) -> u32 { a >> b }
+pub fn at(d: [u8], i: u64) -> u8 { d[i] }
+pub fn cut(d: [u8], i: u64, j: u64) -> u64 { let s = d[i..j]; if s.len == 0 { 0 } else { s.len * 1000 + s[0].to_u64() } }
+pub fn byte(a: u32) -> u8 { a.to_u8() }
+
+pub fn word(d: [u8], i: u64) -> u32 { std.bytes.load_u32_le(d, i) }

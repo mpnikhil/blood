@@ -1,0 +1,239 @@
+/// `blood proof --lean`: closed BIR bodies and the constants they read, printed as Lean 4 data for
+/// the model in `proofs/lean`. This only prints. What a body means, and every proof about it, is
+/// Lean's side, so nothing here can make a false theorem true except by printing the wrong body.
+/// Whatever the model does not cover is printed as `unsupported`, on which the model gets stuck.
+namespace blood.smt;
+
+/// The baked value of one constant: a pool of nodes and the one that is the value.
+pub struct LeanConst { nodes: Vec<compiler.BirConstNode>, root: u32 }
+
+/// Lean's name for BIR type `ty`, by structure.
+priv fn lean_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> str {
+    if ty.to_u64() >= types.len() { return "(.other \"unknown type\")" }
+    match types[ty.to_u64()] {
+        .Unit => ".unit"
+        .Bool => ".bool"
+        .Scalar { scalar } => lean_scalar(scalar)
+        .Array { elem, len } => "(.array ${lean_ty(types, elem)} $len)"
+        .Slice { elem } => "(.slice ${lean_ty(types, elem)})"
+        .View { elem } => "(.view ${lean_ty(types, elem)})"
+        .Mut { .. } => "(.other \"Mut\")"
+        .Struct { .. } => "(.other \"Struct\")"
+        .Enum { .. } => "(.other \"Enum\")"
+        .Tuple { .. } => "(.other \"Tuple\")"
+        .Str => "(.other \"Str\")"
+        .Buf { .. } => "(.other \"Buf\")"
+        _ => "(.other \"type\")"
+    }
+}
+
+priv fn lean_scalar(s: compiler.BirScalar) -> str {
+    if compiler.is_float(s) { "(.other \"float\")" } else { "(.int ${compiler.is_signed_int(s)} ${compiler.bit_width(s)})" }
+}
+
+priv fn lean_bounds(b: compiler.Bounds) -> str {
+    match b { .Checked => ".checked", .Proved => ".proved", .IndexMax { max } => "(.indexMax $max)" }
+}
+
+priv fn lean_bin(op: compiler.BirBinOp) -> Option<str> {
+    match op {
+        .IntAddChecked => .Some(".addChecked")
+        .IntSubChecked => .Some(".subChecked")
+        .IntMulChecked => .Some(".mulChecked")
+        .IntAddWrap => .Some(".addWrap")
+        .IntSubWrap => .Some(".subWrap")
+        .IntMulWrap => .Some(".mulWrap")
+        .IntAddNoWrap => .Some(".addNoWrap")
+        .IntSubNoWrap => .Some(".subNoWrap")
+        .IntMulNoWrap => .Some(".mulNoWrap")
+        .BitAnd => .Some(".and")
+        .BitOr => .Some(".or")
+        .BitXor => .Some(".xor")
+        .ShlChecked => .Some(".shlChecked")
+        .ShrChecked => .Some(".shrChecked")
+        .ShlInRange => .Some(".shlInRange")
+        .ShrInRange => .Some(".shrInRange")
+        .ShlWrap => .Some(".shlWrap")
+        .ShrWrap => .Some(".shrWrap")
+        .Eq => .Some(".eq")
+        .Ne => .Some(".ne")
+        .Lt => .Some(".lt")
+        .Le => .Some(".le")
+        .Gt => .Some(".gt")
+        .Ge => .Some(".ge")
+        _ => .None
+    }
+}
+
+priv fn lean_unary(op: compiler.BirUnaryOp) -> Option<str> {
+    match op { .BoolNot => .Some(".boolNot"), .BitNot => .Some(".bitNot"), _ => .None }
+}
+
+priv fn lean_cast(kind: compiler.BirCastKind) -> Option<str> {
+    match kind { .IntExtendUnsigned => .Some(".zext"), .IntTrunc => .Some(".trunc"), .Bitcast => .Some(".bitcast"), _ => .None }
+}
+
+priv fn lean_literal(v: compiler.BirLiteral) -> str {
+    match v {
+        .Unit => ".unit"
+        .Bool { value } => "(.bool $value)"
+        .Scalar { scalar, bits } => if compiler.is_float(scalar) { "(.other \"float\")" } else { "(.int ${lean_bits(scalar, bits)})" }
+    }
+}
+
+/// An integer's own bits as a plain number: BIR keeps a negative one sign-extended to 64.
+priv fn lean_bits(s: compiler.BirScalar, bits: u64) -> u64 {
+    let w = compiler.bit_width(s)
+    if w >= 64 { bits } else { bits & ((1u64 << w) - 1) }
+}
+
+/// A place as `slot [projections]`, or `None` when a step is one the model does not cover.
+priv fn lean_place(types: Vec<compiler.BirTypeNode>, p: compiler.BirPlace) -> Option<str> {
+    let steps: Vec<str> = []
+    for s in p.projections {
+        match s {
+            .Index { index, bounds, .. } => steps.push(".index $index ${lean_bounds(bounds)}")
+            .Deref { mutable, .. } => { if mutable { return .None }; steps.push(".deref") }
+            _ => return .None
+        }
+    }
+    .Some("${p.root} [${std.text.join(steps, ", ")}]")
+}
+
+priv fn lean_op(p: Proc, consts: Map<blood.Hash, u64>, inst: compiler.BirOp) -> str {
+    let no = ".unsupported \"${compiler.bir_op_name(inst)}\""
+    match inst {
+        .Const { dst, value } => ".const $dst ${lean_literal(value)}"
+        .LoadConstDef { dst, def_hash } => {
+            let i = def_hash.to_u64()
+            if i < p.refs.len() && p.refs[i] is .Some(h) && consts.lookup(h) is .Some(at) { ".loadConst $dst $at" } else { no }
+        }
+        .Copy { dst, src } => ".copy $dst $src"
+        .Unary { dst, ty, op, src } => if lean_unary(op) is .Some(name) { ".unary $dst ${lean_ty(p.types, ty)} $name $src" } else { no }
+        .Binary { dst, operand_ty, op, lhs, rhs } => if lean_bin(op) is .Some(name) { ".binary $dst ${lean_ty(p.types, operand_ty)} $name $lhs $rhs" } else { no }
+        .Cast { dst, src_ty, dst_ty, kind, src } => if lean_cast(kind) is .Some(name) { ".cast $dst ${lean_ty(p.types, src_ty)} ${lean_ty(p.types, dst_ty)} $name $src" } else { no }
+        .ContractBegin | .ContractEnd => ".nop"
+        .LoadPlace { dst, place } => if lean_place(p.types, place) is .Some(at) { ".loadPlace $dst $at" } else { no }
+        .TakeSlot { dst, slot } => ".takeSlot $dst $slot"
+        .StorePlace { place, src } => if lean_place(p.types, place) is .Some(at) { ".storePlace $at $src" } else { no }
+        .CheckBounds { place, index } => if lean_place(p.types, place) is .Some(at) { ".checkBounds $at $index" } else { no }
+        .LoadLe { dst, is_u64, src, index, bounds } => ".loadLe $dst ${if is_u64 { 8u64 } else { 4u64 }} $src $index ${lean_bounds(bounds)}"
+        .SliceSub { dst, src, start, end, bounds, .. } => ".sliceSub $dst $src $start $end ${lean_bounds(bounds)}"
+        .SliceLen { dst, place } => if lean_place(p.types, place) is .Some(at) { ".sliceLen $dst $at" } else { no }
+        .TargetOs { dst } => ".targetOs $dst"
+        .Call { dst, callee, args } => {
+            let i = callee.to_u64()
+            if i >= p.callees.len() { return no }
+            let .Some(at) = p.callees[i] else { return no }
+            let regs: Vec<str> = []
+            for a in args {
+                match a {
+                    .ByValue { reg, .. } => regs.push(".reg $reg")
+                    // A read-only borrow: the callee can't write it, so it sees the value.
+                    .ByPlace { place, convention } => {
+                        if !(convention is .Read) { return no }
+                        let at = lean_place(p.types, place) ?? return no
+                        regs.push(".place $at")
+                    }
+                }
+            }
+            ".call $dst $at [${std.text.join(regs, ", ")}]"
+        }
+        _ => no
+    }
+}
+
+priv fn lean_term(t: compiler.BirTerminator) -> str {
+    match t {
+        .Jump { target } => ".jump $target"
+        .Branch { cond, then_bb, else_bb, .. } => ".branch $cond $then_bb $else_bb"
+        .Return { value, .. } => ".ret $value"
+        .Trap { kind, .. } => ".trap \"${compiler.trap_name(kind)}\""
+        .Switch { .. } => ".unsupported \"Switch\""
+        .Interrupt { .. } => ".unsupported \"Interrupt\""
+    }
+}
+
+/// Why the model cannot run `f` at all, whatever its instructions are.
+priv fn lean_refused(p: Proc) -> str {
+    let f = p.f
+    if f.blocks.len() == 0 { return "no body" }
+    if f.fails is .Some(_) { return "fails" }
+    if f.budget is .Some(_) { return "budget" }
+    if f.wired.len() != 0 || f.needs.len() != 0 || f.call_caps.len() != 0 { return "services" }
+    for q in f.params {
+        if !(q.convention is .Read) { return "a parameter that is not read-only" }
+    }
+    ""
+}
+
+priv fn lean_const(nodes: Vec<compiler.BirConstNode>, at: u32) -> str {
+    match nodes[at.to_u64()] {
+        .Unit => ".unit"
+        .Bool { value } => ".bool $value"
+        .Scalar { scalar, bits } => if compiler.is_float(scalar) { ".other \"float\"" } else { ".int ${lean_bits(scalar, bits)}" }
+        .Array { items } => {
+            // A table of plain numbers is most of what a constant holds, so it prints short.
+            let plain: Vec<str> = []
+            for i in items { if nodes[i.to_u64()] is .Scalar { scalar, bits } && !compiler.is_float(scalar) { plain.push("${lean_bits(scalar, bits)}") } }
+            if plain.len() == items.len() { return "ints [${std.text.join(plain, ", ")}]" }
+            ".seq [${std.text.join(["(${lean_const(nodes, i)})" for i in items], ", ")}]"
+        }
+        _ => ".other \"constant\""
+    }
+}
+
+/// What comes once, before the modules.
+pub const LEAN_HEADER: str = "-- Generated by `blood proof --lean`. Do not edit.\nimport Bir\n\n"
+
+/// The Lean text for `program.procs[root]` and everything it reaches, in namespace `ns`. Calls name
+/// a function by its place in `funs`, constants by their place in `consts`; the root is `root`.
+pub fn lean_module(program: Program, root: u64, values: Map<blood.Hash, LeanConst>, ns: str) -> str {
+    let consts: Map<blood.Hash, u64> = Map.new()
+    let bodies: Vec<str> = []
+    let tables: Vec<str> = []
+    let seen: Set<u64> = []
+    let work: Vec<u64> = [root]
+    let names: Vec<str> = []
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        let p = program.procs[at]
+        for c in p.callees { if c is .Some(t) { work.push(t) } }
+        for b in p.f.blocks {
+            for i in b.insts {
+                if i.op is .LoadConstDef { def_hash, .. } && def_hash.to_u64() < p.refs.len()
+                    && p.refs[def_hash.to_u64()] is .Some(h) && values.get_view(h) is .Some(v) && !consts.contains(h)
+                {
+                    let k = tables.len()
+                    consts.insert(h, k)
+                    // One definition per row, so a proof can speak of a single table.
+                    if v.nodes[v.root.to_u64()] is .Array { items } && items.len() != 0 && v.nodes[items[0].to_u64()] is .Array { .. } {
+                        let rows = ""
+                        for r in 0..items.len() { rows.push("def const${k}_$r : Val := ${lean_const(v.nodes, items[r])}\n") }
+                        tables.push("${rows}def const$k : Val := .seq [${std.text.join(["const${k}_$r" for r in 0..items.len()], ", ")}]\n")
+                    } else { tables.push("def const$k : Val := ${lean_const(v.nodes, v.root)}\n") }
+                }
+            }
+        }
+        let text = "/-- `${p.name}` -/\ndef fn$at : Fn where\n  name := \"${p.name}\"\n"
+        text.push("  refused := \"${lean_refused(p)}\"\n")
+        text.push("  params := [${std.text.join(["${q.slot}" for q in p.f.params], ", ")}]\n  blocks := [\n")
+        for bi in 0..p.f.blocks.len() {
+            let b = p.f.blocks[bi]
+            text.push("    { id := ${b.id}, ops := [\n")
+            for ii in 0..b.insts.len() {
+                text.push("        ${lean_op(p, consts, b.insts[ii].op)}${if ii + 1 == b.insts.len() { "" } else { "," }}\n")
+            }
+            text.push("      ], term := ${lean_term(b.term)} }${if bi + 1 == p.f.blocks.len() { "" } else { "," }}\n")
+        }
+        text.push("  ]\n")
+        names.push("($at, fn$at)")
+        bodies.push(text)
+    }
+    let out = "namespace $ns\nopen Bir\n\nset_option maxRecDepth 8192\n\n"
+    for t in tables { out.push(t); out.push("\n") }
+    for b in bodies { out.push(b); out.push("\n") }
+    out.push("def root : Nat := $root\n\ndef program : Program where\n  funs := [${std.text.join(names, ", ")}]\n")
+    out.push("  consts := [${std.text.join(["const$k" for k in 0..tables.len()], ", ")}]\n\nend $ns\n")
+    out
+}

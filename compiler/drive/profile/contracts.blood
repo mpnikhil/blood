@@ -10,6 +10,8 @@ pub struct ContractOptions {
     solver: str = ""
     /// List the clauses and run no solver.
     list: bool = false
+    /// Print the functions' compiled bodies as Lean 4 data instead, contracts or not.
+    lean: bool = false
 }
 
 /// One part of an input, such as `cents` or `xs.len()`, and its value.
@@ -364,6 +366,35 @@ priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product
     let out: Vec<ContractJob> = []
     for i in 0..plans.len() {
         if encoded[i].goals.len() != 0 { out.push(ContractJob { name: plans[i].name.clone(), def: plans[i].def.clone(), enc: encoded[i].clone() }) }
+    }
+    out
+}
+
+/// The compiled body of every function in `wanted`, with all it reaches, as Lean 4 modules.
+priv fn contract_lean(mut cs: blood.query.QuerySession, link: blood_core.Product, wanted: Vec<ContractRoot>) -> str needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let prog = cs.closed(link)?
+    let inputs = cs.selected_link(link)?
+    let unit_names = prof_k2_unit_names(inputs)
+    let keys: Map<blood.link.UnitId, blood.query.DevKey> = Map.with_capacity(inputs.units.len())
+    for row in inputs.units { keys.insert(row.id, row.key) }
+    let values: Map<blood.Hash, blood.smt.LeanConst> = Map.new()
+    for k in prog.consts { values.insert(k.baked.def, blood.smt.LeanConst { nodes: k.baked.nodes.clone(), root: k.baked.root }) }
+    let out = blood.smt.LEAN_HEADER.clone()
+    for r in wanted {
+        for ui in 0..prog.units.len() {
+            if !(keys.lookup(prog.units[ui].id) is .Some(key) && key.specialization is .None && key.id == r.id) { continue }
+            let bodies = ContractBodies {}
+            let root = contract_body(mut bodies, prog, ui, unit_names)
+            let seen: Set<u64> = []
+            let work: Vec<u64> = [root]
+            while (try work.pop()).ok() is .Some(at) {
+                if !seen.insert(at) { continue }
+                contract_link(mut bodies, prog, at, unit_names)
+                for c in bodies.program.procs[at].callees { if c is .Some(t) { work.push(t) } }
+            }
+            out.push(blood.smt.lean_module(bodies.program, root, values, "Blood.${r.name}"))
+            out.push("\n")
+        }
     }
     out
 }
