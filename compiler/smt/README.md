@@ -44,7 +44,9 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
   bodies up to a limit, so a callee's `ensures` is not needed and not assumed.
 - Integers are exact at machine width: wrapping, overflow traps, shifts and division. A path that traps
   ends there. Other traps, such as an overflow in the body, are not reported.
-- **Not followed yet:** loops (a local a loop writes becomes unknown), recursion, floating point, the
+- **Loops** forget the locals their own turns write, so facts about those come only from the loop's
+  condition. Other locals keep their values.
+- **Not followed yet:** what one turn of a loop passes to the next, recursion, floating point, the
   elements of arrays and slices (lengths are exact), calls through function values, and generic
   functions.
 - **Struct inputs are any field values.** A counterexample may name a value that no public function can

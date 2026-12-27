@@ -8,7 +8,7 @@
 /// - A path that traps ends there, so the code after a check may rely on it.
 /// - A direct call runs its callee's body in place. A `requires` the call breaks is the caller's
 ///   goal; any other trap in the callee is the callee's own business and ends the path.
-/// - A loop header forgets every slot the function may write, which covers any number of turns.
+/// - A loop header forgets every slot its own turns may write, which covers any number of turns.
 namespace blood.smt;
 
 /// Calls followed below the function being proved. A call past it loses its result.
@@ -412,18 +412,62 @@ priv fn writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, op: co
     }
 }
 
-/// Every slot the function may write anywhere, which is what a loop header must forget.
-priv fn all_writes(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Vec<bool> {
-    let out: Vec<bool> = [false for _ in 0..f.slots.len()]
-    for b in f.blocks {
-        for inst in b.insts {
+/// What one loop does to a slot, from its header's view.
+@derive(Copy, Eq)
+priv enum Turn {
+    /// No turn writes it, so it keeps the value it had on entry.
+    Kept
+    /// Turns write it, but only by plain stores: every read before the next store sees one value.
+    Stored
+    /// It may be written unseen, such as through a borrow, so two reads may differ.
+    Shared
+}
+
+/// By slot, what the turns of the loop at header `h` do. Any path from `h` back to `h` stays in
+/// blocks that `h` reaches and that reach `h`, so only their writes count.
+priv fn turns(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, h: u64) -> Vec<Turn> {
+    let n = f.blocks.len()
+    let after: Vec<bool> = [false for _ in 0..n]
+    let work: Vec<u64> = [h]
+    while work.len() != 0 {
+        let b = work.pop() ?? break
+        for t in targets(f.blocks[b].term) { if !after[t.to_u64()] { after[t.to_u64()] = true; work.push(t.to_u64()) } }
+    }
+    let before: Vec<bool> = [false for _ in 0..n]
+    before[h] = true
+    let grew = true
+    while grew {
+        grew = false
+        for b in 0..n {
+            if before[b] { continue }
+            for t in targets(f.blocks[b].term) { if before[t.to_u64()] { before[b] = true; grew = true; break } }
+        }
+    }
+    let out: Vec<Turn> = [Turn.Kept for _ in 0..f.slots.len()]
+    for b in 0..n {
+        if !after[b] || !before[b] { continue }
+        for inst in f.blocks[b].insts {
             match writes(types, f, inst.op) {
-                .Some(ws) => for s in ws { out[s.to_u64()] = true }
-                .None => return [true for _ in 0..f.slots.len()]
+                .Some(ws) => {
+                    let plain = inst.op is .StorePlace { .. }
+                    for s in ws { if !plain { out[s.to_u64()] = .Shared } else if out[s.to_u64()] == .Kept { out[s.to_u64()] = .Stored } }
+                }
+                .None => return [Turn.Shared for _ in 0..f.slots.len()]
             }
         }
     }
     out
+}
+
+/// Any value of the same shape as `v`, given one name, so that what a branch learns about it holds
+/// at the next read.
+priv fn any_like(mut ex: Ex, v: Val, why: str) -> Val {
+    match v {
+        .Bool => .Bool { t: fresh(mut ex, "Bool", why) }
+        .Int { bits, signed, .. } => .Int { t: fresh(mut ex, "(_ BitVec $bits)", why), bits, signed }
+        .Rec { fields } => .Rec { fields: [any_like(mut ex, x, why) for x in fields] }
+        _ => lost(why)
+    }
 }
 
 // --- walking a body ---
@@ -884,7 +928,6 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
     for i in 0..rpo.len() { pos[rpo[i]] = i }
     let header: Vec<bool> = [false for _ in 0..f.blocks.len()]
     for b in rpo { for t in targets(f.blocks[b].term) { if pos[t.to_u64()] <= pos[b] { header[t.to_u64()] = true } } }
-    let written = all_writes(pr.types, f)
     let clauses: Vec<bool> = if blame is .Some(_) { clause_blocks(f, rpo) } else { [false for _ in 0..f.blocks.len()] }
     let slots: Vec<Val> = [lost("a local with no value yet") for _ in 0..f.slots.len()]
     for i in 0..f.params.len() { if i < args.len() { slots[f.params[i].slot.to_u64()] = args[i].clone() } }
@@ -897,7 +940,14 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
         ex.blocks += 1
         let st = enter(mut ex, ways[b])
         if header[b] {
-            for s in 0..st.slots.len() { if written[s] { st.slots[s] = lost("a value a loop changes") } }
+            let does = turns(pr.types, f, b)
+            for s in 0..st.slots.len() {
+                match does[s] {
+                    .Kept => ()
+                    .Stored => st.slots[s] = any_like(mut ex, st.slots[s], "a value a loop changes")
+                    .Shared => st.slots[s] = lost("a value a loop changes")
+                }
+            }
         }
         let in_clause = clause || clauses[b]
         fr.blame = if in_clause { blame.clone() } else { .None }

@@ -237,6 +237,40 @@ test "a local a loop writes is unknown after it, so the goal is never refuted" {
     assert enc.goals[0].bad != "false"
 }
 
+/// `s = x; t = y; while t < y { OPS }; ensures CHECK`, where slot 2 is `s` and slot 3 is `t`, and
+/// the check compares registers 3 and 4, loaded after the loop by `after`.
+priv fn et_loop(ops: Vec<compiler.BirOp>, move after: Vec<compiler.BirOp>) -> Encoding {
+    after.push(et_bin(5, 2, .Eq, 3, 4))
+    let f = et_fn(2, 2, 2, [2, 2, 2, 2, 2, 1, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_store(2, 0), et_store(3, 1)], .Jump { target: 1 })
+        et_block(1, [et_load(2, 3), et_bin(6, 2, .Lt, 2, 1)], et_branch(6, 2, 3))
+        et_block(2, ops, .Jump { target: 1 })
+        et_block(3, after, et_branch(5, 4, 5))
+        et_block(4, [], .Return { value: 3, origin: .None })
+        et_block(5, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    encode(Program { procs: [et_proc("f", f, [])] }, 0, et_params())
+}
+
+test "a local no turn writes keeps its value through the loop" {
+    // The loop writes `t` only, so `s == x` still holds after it.
+    let enc = et_loop([et_store(3, 1)], [et_load(3, 2), et_load(4, 0)])
+    assert enc.goals.len() == 1 && enc.goals[0].bad == "false"
+}
+
+test "two reads of a local a loop stores to agree" {
+    let enc = et_loop([et_store(2, 1)], [et_load(3, 2), et_load(4, 2)])
+    assert enc.goals.len() == 1 && enc.goals[0].bad == "false"
+    // Its value is still not the one it had on entry.
+    let old = et_loop([et_store(2, 1)], [et_load(3, 2), et_load(4, 0)])
+    assert old.goals[0].bad != "false" && old.goals[0].inexact is .Some(_)
+}
+
+test "a local a loop writes by more than plain stores stays unnamed" {
+    let enc = et_loop([.VolatileZero { place: et_place(2) }], [et_load(3, 2), et_load(4, 2)])
+    assert enc.goals[0].bad != "false" && enc.goals[0].inexact is .Some(_)
+}
+
 /// `fn g(x, y) requires y <= x { x - y }`, which calls unit ref 0 at its end when `again`.
 priv fn et_callee(again: bool) -> compiler.BirFunction {
     let tail: Vec<compiler.BirOp> = [et_bin(3, 2, .IntSubChecked, 0, 1)]
